@@ -1,0 +1,302 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Laboratorio 2 - Infraestructura en Alta Disponibilidad con NGINX usando AWS CloudFormation.
+  Crea una VPC, dos subredes publicas en diferentes zonas de disponibilidad, dos instancias EC2 con NGINX,
+  un Application Load Balancer, Target Group, Listener HTTP y Security Groups.
+
+Parameters:
+  KeyName:
+    Description: Nombre del Key Pair SSH existente en la region seleccionada.
+    Type: AWS::EC2::KeyPair::KeyName
+
+  InstanceType:
+    Description: Tipo de instancia EC2. Se recomienda t3.micro porque en esta cuenta t2.micro no aparece como Free Tier elegible.
+    Type: String
+    Default: t3.micro
+    AllowedValues:
+      - t3.micro
+      - t2.micro
+    ConstraintDescription: Seleccione t3.micro o t2.micro segun disponibilidad de Free Tier en la region.
+
+  LatestAmiId:
+    Description: AMI mas reciente de Amazon Linux 2023 para EC2.
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Resources:
+  LabVPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: Lab2-VPC-AltaDisponibilidad
+
+  LabInternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: Lab2-InternetGateway
+
+  LabAttachGateway:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref LabVPC
+      InternetGatewayId: !Ref LabInternetGateway
+
+  LabPublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref LabVPC
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: Lab2-PublicSubnet-AZ-A
+
+  LabPublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref LabVPC
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: Lab2-PublicSubnet-AZ-B
+
+  LabPublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref LabVPC
+      Tags:
+        - Key: Name
+          Value: Lab2-PublicRouteTable
+
+  LabPublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: LabAttachGateway
+    Properties:
+      RouteTableId: !Ref LabPublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref LabInternetGateway
+
+  LabSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref LabPublicSubnetA
+      RouteTableId: !Ref LabPublicRouteTable
+
+  LabSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref LabPublicSubnetB
+      RouteTableId: !Ref LabPublicRouteTable
+
+  LoadBalancerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Permite trafico HTTP publico hacia el Application Load Balancer.
+      VpcId: !Ref LabVPC
+      SecurityGroupIngress:
+        - Description: HTTP desde Internet
+          IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+      SecurityGroupEgress:
+        - Description: Trafico saliente permitido
+          IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: Lab2-ALB-SG
+
+  EC2SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Permite HTTP desde el Load Balancer y SSH para administracion.
+      VpcId: !Ref LabVPC
+      SecurityGroupIngress:
+        - Description: HTTP desde el Load Balancer
+          IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref LoadBalancerSecurityGroup
+        - Description: SSH desde Internet para fines academicos del laboratorio
+          IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+      SecurityGroupEgress:
+        - Description: Trafico saliente permitido
+          IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: Lab2-EC2-SG
+
+  WebServerInstanceA:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      KeyName: !Ref KeyName
+      SubnetId: !Ref LabPublicSubnetA
+      SecurityGroupIds:
+        - !Ref EC2SecurityGroup
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          dnf update -y
+          dnf install -y nginx
+          systemctl enable nginx
+          systemctl start nginx
+          cat > /usr/share/nginx/html/index.html <<HTML
+          <!DOCTYPE html>
+          <html lang="es">
+          <head>
+            <meta charset="UTF-8">
+            <title>Laboratorio 2 - CloudFormation</title>
+            <style>
+              body { font-family: Arial, sans-serif; background: #f4f7fb; color: #1f2937; text-align: center; padding-top: 80px; }
+              .card { background: white; max-width: 760px; margin: auto; padding: 32px; border-radius: 16px; box-shadow: 0 8px 24px rgba(0,0,0,0.12); }
+              h1 { color: #0f766e; }
+              .badge { display: inline-block; background: #d1fae5; color: #065f46; padding: 8px 14px; border-radius: 999px; font-weight: bold; }
+            </style>
+          </head>
+          <body>
+            <div class="card">
+              <div class="badge">Instancia EC2 A - NGINX activo</div>
+              <h1>Laboratorio 2 - Alta Disponibilidad con AWS CloudFormation</h1>
+              <p>Servidor web NGINX desplegado automaticamente mediante UserData.</p>
+              <p><strong>Zona de disponibilidad:</strong> ${AWS::Region} - AZ A</p>
+              <p>El trafico ingresa por medio de un Application Load Balancer.</p>
+            </div>
+          </body>
+          </html>
+          HTML
+      Tags:
+        - Key: Name
+          Value: Lab2-EC2-NGINX-A
+
+  WebServerInstanceB:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      KeyName: !Ref KeyName
+      SubnetId: !Ref LabPublicSubnetB
+      SecurityGroupIds:
+        - !Ref EC2SecurityGroup
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          dnf update -y
+          dnf install -y nginx
+          systemctl enable nginx
+          systemctl start nginx
+          cat > /usr/share/nginx/html/index.html <<HTML
+          <!DOCTYPE html>
+          <html lang="es">
+          <head>
+            <meta charset="UTF-8">
+            <title>Laboratorio 2 - CloudFormation</title>
+            <style>
+              body { font-family: Arial, sans-serif; background: #f4f7fb; color: #1f2937; text-align: center; padding-top: 80px; }
+              .card { background: white; max-width: 760px; margin: auto; padding: 32px; border-radius: 16px; box-shadow: 0 8px 24px rgba(0,0,0,0.12); }
+              h1 { color: #1d4ed8; }
+              .badge { display: inline-block; background: #dbeafe; color: #1e40af; padding: 8px 14px; border-radius: 999px; font-weight: bold; }
+            </style>
+          </head>
+          <body>
+            <div class="card">
+              <div class="badge">Instancia EC2 B - NGINX activo</div>
+              <h1>Laboratorio 2 - Alta Disponibilidad con AWS CloudFormation</h1>
+              <p>Servidor web NGINX desplegado automaticamente mediante UserData.</p>
+              <p><strong>Zona de disponibilidad:</strong> ${AWS::Region} - AZ B</p>
+              <p>El trafico ingresa por medio de un Application Load Balancer.</p>
+            </div>
+          </body>
+          </html>
+          HTML
+      Tags:
+        - Key: Name
+          Value: Lab2-EC2-NGINX-B
+
+  LabApplicationLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: lab2-nginx-alb
+      Scheme: internet-facing
+      Type: application
+      IpAddressType: ipv4
+      SecurityGroups:
+        - !Ref LoadBalancerSecurityGroup
+      Subnets:
+        - !Ref LabPublicSubnetA
+        - !Ref LabPublicSubnetB
+      Tags:
+        - Key: Name
+          Value: Lab2-ApplicationLoadBalancer
+
+  LabTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: lab2-nginx-tg
+      VpcId: !Ref LabVPC
+      Protocol: HTTP
+      Port: 80
+      TargetType: instance
+      HealthCheckEnabled: true
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      Matcher:
+        HttpCode: '200'
+      Targets:
+        - Id: !Ref WebServerInstanceA
+          Port: 80
+        - Id: !Ref WebServerInstanceB
+          Port: 80
+      Tags:
+        - Key: Name
+          Value: Lab2-NGINX-TargetGroup
+
+  LabHTTPListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LabApplicationLoadBalancer
+      Protocol: HTTP
+      Port: 80
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref LabTargetGroup
+
+Outputs:
+  LoadBalancerDNS:
+    Description: DNS publico del Application Load Balancer para validar el sitio web.
+    Value: !GetAtt LabApplicationLoadBalancer.DNSName
+
+  LoadBalancerURL:
+    Description: URL HTTP del sitio publicado mediante el Load Balancer.
+    Value: !Sub "http://${LabApplicationLoadBalancer.DNSName}"
+
+  InstanceAId:
+    Description: ID de la primera instancia EC2 con NGINX.
+    Value: !Ref WebServerInstanceA
+
+  InstanceBId:
+    Description: ID de la segunda instancia EC2 con NGINX.
+    Value: !Ref WebServerInstanceB
+
+  VPCId:
+    Description: ID de la VPC creada para el laboratorio.
+    Value: !Ref LabVPC
